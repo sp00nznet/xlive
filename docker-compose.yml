@@ -1,0 +1,13 @@
+services:
+  xlive-relay:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "36000:36000"   # TCP control
+      - "36001:36001"   # HTTP dashboard/API
+    command:
+      - "-addr=:36000"
+      - "-http=:36001"
+      - "-max-sessions=1000"
+    # Optional: uncomment for verbose logging
+    # command: ["-addr=:36000", "-http=:36001", "-v"]
