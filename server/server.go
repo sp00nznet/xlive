@@ -23,22 +23,32 @@ import (
 //   REGISTER    0x03  xnkid(8) max_players(1) qos_len(2) qos_data(N)
 //   UNREGISTER  0x04  (empty)
 //   SEARCH      0x05  title_id(4)
+//   JOIN        0x06  xnkid(8)
+//   LEAVE       0x07  xnkid(8)
 //   HEARTBEAT   0x08  (empty)
 //
 // Server → Client:
-//   HELLO_ACK   0x81  client_id(4)
-//   SESSION_LIST 0x85  count(2) [xnkid(8) xnaddr(36) cur(1) max(1) qos_len(2) qos(N) ...]
-//   ERROR       0x8F  code(4) msg(≤64, null-term)
+//   HELLO_ACK      0x81  client_id(4)
+//   SESSION_LIST   0x85  count(2) [xnkid(8) xnaddr(36) cur(1) max(1) qos_len(2) qos(N) ...]
+//   JOIN_ACK       0x86  xnkid(8) host_xnaddr(36)
+//   PLAYER_JOINED  0x87  xnkid(8) peer_xnaddr(36) peer_id(4)   -- pushed to host
+//   PLAYER_LEFT    0x88  xnkid(8) peer_id(4)                   -- pushed to host
+//   ERROR          0x8F  code(4) msg(≤64, null-term)
 
 const (
 	msgHello      = 0x01
 	msgRegister   = 0x03
 	msgUnregister = 0x04
 	msgSearch     = 0x05
+	msgJoin       = 0x06
+	msgLeave      = 0x07
 	msgHeartbeat  = 0x08
 
 	msgHelloAck     = 0x81
 	msgSessionList  = 0x85
+	msgJoinAck      = 0x86
+	msgPlayerJoined = 0x87
+	msgPlayerLeft   = 0x88
 	msgError        = 0x8F
 
 	heartbeatInterval = 30 * time.Second
@@ -58,7 +68,6 @@ type Server struct {
 	nextID  uint32
 	stopped chan struct{}
 
-	// stats
 	totalConnections uint64
 }
 
@@ -117,6 +126,19 @@ func (s *Server) removeClient(id uint32) {
 	s.reg.RemovePlayer(id)
 }
 
+// pushToClient sends a packet to a specific client by ID.
+// Returns false if the client is not found.
+func (s *Server) pushToClient(clientID uint32, msgType uint8, payload []byte) bool {
+	s.mu.RLock()
+	c, ok := s.clients[clientID]
+	s.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	c.send(msgType, payload)
+	return true
+}
+
 func (s *Server) ClientCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -152,6 +174,8 @@ type client struct {
 	titleID uint32
 	name    string
 	xnaddr  [36]byte
+
+	sendMu sync.Mutex // serialises writes to conn
 }
 
 func newClient(id uint32, conn net.Conn, srv *Server) *client {
@@ -162,6 +186,13 @@ func (c *client) logf(f string, a ...any) {
 	if c.srv.verbose {
 		log.Printf("[client %d %s] "+f, append([]any{c.id, c.conn.RemoteAddr()}, a...)...)
 	}
+}
+
+// send writes a packet to this client, safe to call from any goroutine.
+func (c *client) send(msgType uint8, payload []byte) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	return writePacket(c.conn, msgType, payload)
 }
 
 func (c *client) run() {
@@ -202,6 +233,10 @@ func (c *client) handle(msgType uint8, payload []byte) error {
 		return nil
 	case msgSearch:
 		return c.handleSearch(payload)
+	case msgJoin:
+		return c.handleJoin(payload)
+	case msgLeave:
+		return c.handleLeave(payload)
 	case msgHeartbeat:
 		c.srv.reg.Heartbeat(c.id)
 		return nil
@@ -231,10 +266,9 @@ func (c *client) handleHello(p []byte) error {
 	}
 	c.logf("HELLO title=0x%08X name=%q", c.titleID, c.name)
 
-	// ACK: client_id(4)
 	ack := make([]byte, 4)
 	binary.BigEndian.PutUint32(ack, c.id)
-	return writePacket(c.conn, msgHelloAck, ack)
+	return c.send(msgHelloAck, ack)
 }
 
 func (c *client) handleRegister(p []byte) error {
@@ -254,7 +288,6 @@ func (c *client) handleRegister(p []byte) error {
 		copy(qosData, p[11:11+qosLen])
 	}
 
-	// Remove any previous session from this client first
 	c.srv.reg.UnregisterByClient(c.id)
 
 	sess := &Session{
@@ -286,8 +319,66 @@ func (c *client) handleSearch(p []byte) error {
 	return c.sendSessionList(sessions)
 }
 
+func (c *client) handleJoin(p []byte) error {
+	if len(p) < 8 {
+		return fmt.Errorf("JOIN too short")
+	}
+	var xnkid [8]byte
+	copy(xnkid[:], p[0:8])
+
+	sess, ok := c.srv.reg.Get(xnkid)
+	if !ok {
+		return fmt.Errorf("session not found")
+	}
+	if !c.srv.reg.AddPlayer(xnkid, c.id) {
+		return fmt.Errorf("session full or not found")
+	}
+
+	c.logf("JOIN session %s", sess.XNKIDHex())
+	log.Printf("[client %d] joined session %s (host=%d)", c.id, sess.XNKIDHex(), sess.HostClientID)
+
+	// Send JOIN_ACK to joining client: xnkid(8) + host_xnaddr(36)
+	ack := make([]byte, 8+36)
+	copy(ack[0:8], xnkid[:])
+	copy(ack[8:44], sess.HostXNADDR[:])
+	if err := c.send(msgJoinAck, ack); err != nil {
+		return err
+	}
+
+	// Push PLAYER_JOINED to host: xnkid(8) + peer_xnaddr(36) + peer_id(4)
+	notif := make([]byte, 8+36+4)
+	copy(notif[0:8], xnkid[:])
+	copy(notif[8:44], c.xnaddr[:])
+	binary.BigEndian.PutUint32(notif[44:48], c.id)
+	c.srv.pushToClient(sess.HostClientID, msgPlayerJoined, notif)
+
+	return nil
+}
+
+func (c *client) handleLeave(p []byte) error {
+	if len(p) < 8 {
+		return fmt.Errorf("LEAVE too short")
+	}
+	var xnkid [8]byte
+	copy(xnkid[:], p[0:8])
+
+	sess, ok := c.srv.reg.Get(xnkid)
+	if !ok {
+		return nil // already gone, fine
+	}
+	c.srv.reg.RemovePlayer(c.id)
+	c.logf("LEAVE session %s", sess.XNKIDHex())
+
+	// Push PLAYER_LEFT to host: xnkid(8) + peer_id(4)
+	notif := make([]byte, 8+4)
+	copy(notif[0:8], xnkid[:])
+	binary.BigEndian.PutUint32(notif[8:12], c.id)
+	c.srv.pushToClient(sess.HostClientID, msgPlayerLeft, notif)
+
+	return nil
+}
+
 func (c *client) sendSessionList(sessions []*Session) error {
-	// count(2) + per session: xnkid(8)+xnaddr(36)+cur(1)+max(1)+qos_len(2)+qos_data(N)
 	size := 2
 	for _, s := range sessions {
 		size += 8 + 36 + 1 + 1 + 2 + len(s.QoSData)
@@ -310,7 +401,7 @@ func (c *client) sendSessionList(sessions []*Session) error {
 		copy(buf[off:], s.QoSData)
 		off += len(s.QoSData)
 	}
-	return writePacket(c.conn, msgSessionList, buf)
+	return c.send(msgSessionList, buf)
 }
 
 func (c *client) sendError(code uint32, msg string) {
@@ -320,7 +411,7 @@ func (c *client) sendError(code uint32, msg string) {
 	buf := make([]byte, 4+len(msg)+1)
 	binary.BigEndian.PutUint32(buf[0:4], code)
 	copy(buf[4:], msg)
-	writePacket(c.conn, msgError, buf)
+	c.send(msgError, buf)
 }
 
 // ---- wire helpers ----

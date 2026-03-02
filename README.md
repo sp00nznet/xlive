@@ -87,12 +87,32 @@ xlive::Connect("relay.example.com", 36000,
                my_xnaddr,   // 36-byte XNADDR
                "PlayerName");
 
+// Register callbacks for server-pushed join/leave events (host side).
+// These fire from the background reader thread.
+xlive::SetCallbacks(
+    [](const xlive::PeerInfo& peer) {
+        // A player joined your session
+        // peer.xnkid, peer.xnaddr, peer.peer_id
+    },
+    [](const uint8_t* xnkid, uint32_t peer_id) {
+        // A player left your session
+    });
+
 // When hosting a session:
 xlive::RegisterSession(xnkid, qos_data, qos_len, max_players);
 
 // When searching for sessions:
 xlive::Session sessions[32];
 int count = xlive::SearchSessions(sessions, 32);
+
+// When joining a session:
+uint8_t host_xnaddr[36];
+if (xlive::JoinSession(xnkid, host_xnaddr)) {
+    // connect to host at host_xnaddr via XNet
+}
+
+// When leaving a session:
+xlive::LeaveSession(xnkid);
 
 // On shutdown:
 xlive::Disconnect();
@@ -112,15 +132,20 @@ All packets: `u8 type | u16 length | [payload]`
 | 0x03 | REGISTER    | xnkid(8) max_players(1) qos_len(2) qos_data(N)       |
 | 0x04 | UNREGISTER  | (empty)                                              |
 | 0x05 | SEARCH      | title_id(4) — 0 = use connected title                |
+| 0x06 | JOIN        | xnkid(8) — join a session; triggers push to host     |
+| 0x07 | LEAVE       | xnkid(8) — leave a session; triggers push to host    |
 | 0x08 | HEARTBEAT   | (empty) — sent every 20s to keep session alive       |
 
 ### Server → Client
 
-| Type | Name         | Payload                                                      |
-|------|--------------|--------------------------------------------------------------|
-| 0x81 | HELLO_ACK    | client_id(4)                                                 |
-| 0x85 | SESSION_LIST | count(2) + [xnkid(8) xnaddr(36) cur(1) max(1) qos_len(2) qos(N)] × N |
-| 0x8F | ERROR        | code(4) msg(≤64, null-term)                                  |
+| Type | Name          | Payload                                                          |
+|------|---------------|------------------------------------------------------------------|
+| 0x81 | HELLO_ACK     | client_id(4)                                                     |
+| 0x85 | SESSION_LIST  | count(2) + [xnkid(8) xnaddr(36) cur(1) max(1) qos_len(2) qos(N)] × N |
+| 0x86 | JOIN_ACK      | xnkid(8) host_xnaddr(36) — response to JOIN                     |
+| 0x87 | PLAYER_JOINED | xnkid(8) peer_xnaddr(36) peer_id(4) — pushed to session host    |
+| 0x88 | PLAYER_LEFT   | xnkid(8) peer_id(4) — pushed to session host                    |
+| 0x8F | ERROR         | code(4) msg(≤64, null-term)                                      |
 
 Sessions expire after 90 seconds without a heartbeat.
 
