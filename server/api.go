@@ -137,8 +137,19 @@ tr:hover td{background:#1a1a1a}
 <h2>Active Sessions</h2>
 <div id="sessions"></div>
 <script>
+const KNOWN_TITLES = {
+  '0x584109A8': 'Vigilante 8 Arcade',
+  '0x584108A2': 'Bomberman Live',
+  '0x5841058A': 'Geometry Wars 2',
+  '0x58410900': 'Uno',
+};
 const fmt = {
-  titleID: v => '<span class="tag">'+v+'</span>',
+  titleID: v => {
+    const name = KNOWN_TITLES[v.toUpperCase()] || KNOWN_TITLES[v];
+    return name
+      ? '<span class="tag" title="'+v+'">'+name+'</span>'
+      : '<span class="tag">'+v+'</span>';
+  },
   age: s => s<60 ? s.toFixed(0)+'s' : (s/60).toFixed(1)+'m',
 };
 async function load() {

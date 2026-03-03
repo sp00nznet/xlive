@@ -4,6 +4,8 @@ A lightweight relay server that stands in for Xbox Live session management in
 static-recompiled Xbox 360 titles. Game-agnostic — any title using the xlive
 client library can discover sessions through this server.
 
+![Dashboard](relay.png)
+
 ## What it does
 
 Xbox 360 games use Xbox Live's XGI layer for multiplayer session creation and
@@ -68,6 +70,9 @@ xlive-relay.exe -addr :36000 -http :36001
 | `/api/sessions`                   | GET      | List active sessions    |
 | `/api/sessions?xnkid=AABB...`     | DELETE   | Remove a session        |
 | `/api/stats`                      | GET      | Server statistics       |
+
+The dashboard resolves known title IDs to game names (e.g. `0x584109A8` →
+*Vigilante 8 Arcade*). Unknown titles show the raw hex ID.
 
 ## Client Library (C++)
 
